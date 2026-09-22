@@ -17,6 +17,7 @@ Audio-thread reads | getRawParameterValue(id) returns a std::atomic<float>*
 UI binding | SliderAttachment / ButtonAttachment keep the widget and the parameter in sync
 
 
+<p><strong>Pattern: table-driven mapping.</strong> Pharo picks the widget for each parameter (<code>DSP &gt;&gt; apvtsWidgetStyles</code>, a dictionary from Faust control to <code>{ style. textBox }</code>) and writes it into the descriptor row. The editor builds each slider with <code>new juce::Slider (d.style, d.textBox)</code>, so no widget logic lives in C++, and a new mapping is one new dictionary entry.</p>
 <p>Each row carries:</p>
 <pre><code class="language-cpp">struct Descriptor {
     const char* id;         // Faust shortname  → APVTS parameter id
@@ -24,14 +25,16 @@ UI binding | SliderAttachment / ButtonAttachment keep the widget and the paramet
     const char* label;      // Faust label      → host and editor display name
     float min, max, def, step;
     bool isToggle;
+    juce::Slider::SliderStyle style;            // widget chosen in Pharo
+    juce::Slider::TextEntryBoxPosition textBox;
 };
 </code></pre>
 <p>Faust omits <code>min</code>, <code>max</code>, <code>init</code> and <code>step</code> on buttons and checkboxes. <code>cppFloatAt:in:default:</code> fills them with <code>0</code>, <code>1</code>, <code>0</code> and <code>0.01</code>. <code>cppFloat:</code> turns integers into valid float literals (<code>4</code> → <code>4.0f</code>).</p>
 <p>Rows generated for the reference synth (<code>SquareOsc</code> → <code>AREnv</code> × <code>gain</code>, exported as MonoSynth):</p>
 <pre><code class="language-cpp">static const Descriptor table[] = {
-        { "AREnvAttack", "/MyApp/AREnvAttack", "AREnvAttack", 0.0f, 4.0f, 0.01f, 0.001f, false },
-        { "AREnvRelease", "/MyApp/AREnvRelease", "AREnvRelease", 0.001f, 2.0f, 0.1f, 0.001f, false },
-        { "SquareOsc2uLevel", "/MyApp/SquareOsc2uLevel", "SquareOsc2uLevel", 0.0f, 1.0f, 0.5f, 0.001f, false },
+        { "AREnvAttack", "/MyApp/AREnvAttack", "AREnvAttack", 0.0f, 4.0f, 0.01f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+        { "AREnvRelease", "/MyApp/AREnvRelease", "AREnvRelease", 0.001f, 2.0f, 0.1f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+        { "SquareOsc2uLevel", "/MyApp/SquareOsc2uLevel", "SquareOsc2uLevel", 0.0f, 1.0f, 0.5f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
 };
 </code></pre>
 <h2>Runtime behaviour (generated C++)</h2>
@@ -49,7 +52,7 @@ UI binding | SliderAttachment / ButtonAttachment keep the widget and the paramet
 <p><code>MapUI</code> maps each Faust path to the zone inside <code>mydsp</code>, so this copies the host's values into the DSP.</p>
 <p><strong>State.</strong> <code>getStateInformation</code> serializes <code>apvts.copyState()</code> to XML and binary. <code>setStateInformation</code> restores it with <code>replaceState</code>.</p>
 <p><strong>Parameter versioning.</strong> Ids are declared as <code>juce::ParameterID { id, 1 }</code>. JUCE 7 and later need the version hint for AU hosts.</p>
-<p><strong>Editor.</strong> The constructor walks the same table and creates a widget plus attachment for each row, so the editor always shows exactly the APVTS parameters. The editor is identical for Effect and MonoSynth.</p>
+<p><strong>Editor.</strong> The constructor walks the same table and creates a widget plus attachment for each row, with the slider style and text box taken from the row, so the editor always shows exactly the APVTS parameters. The editor is identical for Effect and MonoSynth.</p>
 <h2>Testing</h2>
 <ul>
 <li>Every generation step has a <code>...From: aJsonString</code> form, so tests feed real Faust JSON without FFI or an initialized DSP.</li>
@@ -65,6 +68,8 @@ UI binding | SliderAttachment / ButtonAttachment keep the widget and the paramet
 <li><strong>Allocation on the audio thread.</strong> <code>MapUI::setParamValue</code> takes a <code>const std::string&amp;</code>, so each call builds a string and does a map lookup. Paths longer than the small-string buffer (15 chars in libstdc++, 22 in libc++) allocate. The fix is to cache the zone pointers once in the constructor (<code>MapUI::getParamZone</code>) and write <code>*zone[i] = raw[i]-&gt;load()</code>. <code>handleMidi</code> has the same issue.</li>
 <li><strong>Empty table.</strong> If filtering removes every control (for example a synth that only has <code>freq</code>, <code>gate</code> and <code>gain</code>), <code>table[] = {}</code> and <code>raw[0]</code> are zero-length arrays. MSVC rejects them.</li>
 <li><strong>Labels are asserted, not escaped</strong> (see Validation).</li>
+<li><strong>Vertical faders get a row layout.</strong> The editor lays out one 64 px row per control, so a <code>vslider</code> becomes a very short vertical fader. They need a column layout.</li>
+<li><strong>Menus and radio buttons are not mapped.</strong> Faust <code>[style:menu{...}]</code> and <code>[style:radio{...}]</code> would map naturally to a JUCE <code>ComboBox</code> and radio buttons; today they fall back to the plain widget for their type.</li>
 </ol></body></html># APVTS generation in Phausto
 
 How the JUCE exporter turns a Phausto DSP into host-visible plugin parameters, and why it works this way.
@@ -129,10 +134,15 @@ The plugin type decides the exclusions through `PhPluginType >> excludesControl:
 
 ## Mapping Faust controls to JUCE
 
-| Faust type | JUCE parameter | Editor widget |
+| Faust control | JUCE parameter | Editor widget |
 |---|---|---|
-| `hslider`, `vslider`, `nentry` | `AudioParameterFloat` with `NormalisableRange (min, max, step)`, default `init` | Rotary `Slider` + `SliderAttachment` |
+| `hslider` | `AudioParameterFloat` with `NormalisableRange (min, max, step)`, default `init` | `Slider::LinearHorizontal`, text box right |
+| `vslider` | same | `Slider::LinearVertical`, text box below |
+| `nentry` | same | `Slider::IncDecButtons`, text box left |
+| any slider with `[style:knob]` | same | `Slider::RotaryHorizontalVerticalDrag`, text box below |
 | `button`, `checkbox` | `AudioParameterBool`, default `init > 0.5` | `ToggleButton` + `ButtonAttachment` |
+
+**Pattern: table-driven mapping.** Pharo picks the widget for each parameter (`DSP >> apvtsWidgetStyles`, a dictionary from Faust control to `{ style. textBox }`) and writes it into the descriptor row. The editor builds each slider with `new juce::Slider (d.style, d.textBox)`, so no widget logic lives in C++, and a new mapping is one new dictionary entry.
 
 Each row carries:
 
@@ -143,6 +153,8 @@ struct Descriptor {
     const char* label;      // Faust label      → host and editor display name
     float min, max, def, step;
     bool isToggle;
+    juce::Slider::SliderStyle style;            // widget chosen in Pharo
+    juce::Slider::TextEntryBoxPosition textBox;
 };
 ```
 
@@ -152,9 +164,9 @@ Rows generated for the reference synth (`SquareOsc` → `AREnv` × `gain`, expor
 
 ```cpp
 static const Descriptor table[] = {
-        { "AREnvAttack", "/MyApp/AREnvAttack", "AREnvAttack", 0.0f, 4.0f, 0.01f, 0.001f, false },
-        { "AREnvRelease", "/MyApp/AREnvRelease", "AREnvRelease", 0.001f, 2.0f, 0.1f, 0.001f, false },
-        { "SquareOsc2uLevel", "/MyApp/SquareOsc2uLevel", "SquareOsc2uLevel", 0.0f, 1.0f, 0.5f, 0.001f, false },
+        { "AREnvAttack", "/MyApp/AREnvAttack", "AREnvAttack", 0.0f, 4.0f, 0.01f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+        { "AREnvRelease", "/MyApp/AREnvRelease", "AREnvRelease", 0.001f, 2.0f, 0.1f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
+        { "SquareOsc2uLevel", "/MyApp/SquareOsc2uLevel", "SquareOsc2uLevel", 0.0f, 1.0f, 0.5f, 0.001f, false, juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight },
 };
 ```
 
@@ -183,7 +195,7 @@ for (int i = 0; i < PhaustoParams::count; ++i)
 
 **Parameter versioning.** Ids are declared as `juce::ParameterID { id, 1 }`. JUCE 7 and later need the version hint for AU hosts.
 
-**Editor.** The constructor walks the same table and creates a widget plus attachment for each row, so the editor always shows exactly the APVTS parameters. The editor is identical for Effect and MonoSynth.
+**Editor.** The constructor walks the same table and creates a widget plus attachment for each row, with the slider style and text box taken from the row, so the editor always shows exactly the APVTS parameters. The editor is identical for Effect and MonoSynth.
 
 ## Testing
 
@@ -200,3 +212,5 @@ for (int i = 0; i < PhaustoParams::count; ++i)
 5. **Allocation on the audio thread.** `MapUI::setParamValue` takes a `const std::string&`, so each call builds a string and does a map lookup. Paths longer than the small-string buffer (15 chars in libstdc++, 22 in libc++) allocate. The fix is to cache the zone pointers once in the constructor (`MapUI::getParamZone`) and write `*zone[i] = raw[i]->load()`. `handleMidi` has the same issue.
 6. **Empty table.** If filtering removes every control (for example a synth that only has `freq`, `gate` and `gain`), `table[] = {}` and `raw[0]` are zero-length arrays. MSVC rejects them.
 7. **Labels are asserted, not escaped** (see Validation).
+8. **Vertical faders get a row layout.** The editor lays out one 64 px row per control, so a `vslider` becomes a very short vertical fader. They need a column layout.
+9. **Menus and radio buttons are not mapped.** Faust `[style:menu{...}]` and `[style:radio{...}]` would map naturally to a JUCE `ComboBox` and radio buttons; today they fall back to the plain widget for their type.
